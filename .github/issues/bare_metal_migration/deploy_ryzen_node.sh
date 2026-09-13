@@ -436,6 +436,29 @@ if [ "${SKIP_TMUX_DAEMON}" != "true" ]; then
         fi
     done
 
+    # Step 5: Configure and Start nvpair tmux Daemon Service
+    log_info "Stopping any existing LMS or multiplexer processes..."
+    sudo -u teqonix /home/teqonix/.lmstudio/bin/lms server stop 2>/dev/null || true
+    pkill -9 -f "pair_model_multiplexer" 2>/dev/null || true
+    pkill -9 -f "llmster" 2>/dev/null || true
+    pkill -9 -f "llama-server" 2>/dev/null || true
+    sleep 2
+
+    # Start stock LM Studio server on port 1235 binding to 0.0.0.0 with CORS
+    if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
+        log_info "Starting stock LM Studio server on port 1235 (0.0.0.0)..."
+        sudo -u teqonix /home/teqonix/.lmstudio/bin/lms server start --port 1235 --bind 0.0.0.0 --cors
+        sleep 2
+
+        # Preload target resident models into stock LM Studio
+        log_info "Preloading resident LLM models into LM Studio..."
+        TARGET_MODELS=("nvidia/nemotron-3-nano-4b" "gemma-4-31b" "qwen3.8-27b")
+        for mdl in "${TARGET_MODELS[@]}"; do
+            log_info "Loading ${mdl} via lms CLI..."
+            sudo -u teqonix /home/teqonix/.lmstudio/bin/lms load "${mdl}" --gpu max -y || log_warn "Failed to load ${mdl}."
+        done
+    fi
+
     if [ -n "${NVPAIR_INSTALLER}" ]; then
         bash "${NVPAIR_INSTALLER}" --user "teqonix"
     else
@@ -443,45 +466,10 @@ if [ "${SKIP_TMUX_DAEMON}" != "true" ]; then
         exit 1
     fi
 
-    # Restart nvpair.service to reload manifests and initiate engine manager
+    # Restart nvpair.service to reload manifests and discover local engine
     log_info "Restarting nvpair.service to discover local engine and models..."
     systemctl restart nvpair.service 2>/dev/null || true
-
-    # Orchestrate LM Studio engine start via nvpair-engine-manager
-    if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
-        log_info "Connecting to nvpair-engine-manager control plane to start LM Studio engine..."
-        PAIR_CERT="/home/teqonix/.config/Nvidia Corporation/Personal AI Router/cluster/node.crt"
-        PAIR_KEY="/home/teqonix/.config/Nvidia Corporation/Personal AI Router/cluster/node.key"
-        EM_STARTED=false
-
-        for _em_wait in {1..20}; do
-            if [ -f "${PAIR_CERT}" ] && [ -f "${PAIR_KEY}" ]; then
-                START_RESP=$(curl -k -s --cert "${PAIR_CERT}" --key "${PAIR_KEY}" \
-                    -X POST https://127.0.0.1:14323/v1/engines/start \
-                    -H 'Content-Type: application/json' \
-                    -d '{"engine":"lmstudio"}' 2>/dev/null || true)
-                if echo "${START_RESP}" | grep -q '"installed":true'; then
-                    log_success "nvpair-engine-manager started LM Studio: ${START_RESP}"
-                    EM_STARTED=true
-                    break
-                fi
-            fi
-            sleep 1
-        done
-
-        if [ "${EM_STARTED}" != true ]; then
-            log_warn "nvpair-engine-manager control plane not ready. Starting LM Studio server directly..."
-            sudo -u teqonix /home/teqonix/.lmstudio/bin/lms server start --port 1235 --bind 0.0.0.0 --cors 2>/dev/null || true
-        fi
-
-        # Preload target resident models into stock LM Studio
-        log_info "Preloading resident LLM models into LM Studio..."
-        TARGET_MODELS=("nvidia/nemotron-3-nano-4b" "gemma-4-31b" "qwen3.8-27b")
-        for mdl in "${TARGET_MODELS[@]}"; do
-            log_info "Loading ${mdl} via lms CLI..."
-            sudo -u teqonix /home/teqonix/.lmstudio/bin/lms load "${mdl}" --gpu max -y 2>/dev/null || log_warn "Failed to load ${mdl} (may already be loaded or downloading)."
-        done
-    fi
+    sleep 3
 else
     log_info "Step 5: Skipping nvpair tmux daemon setup (--skip-tmux-daemon specified)."
 fi
