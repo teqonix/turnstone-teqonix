@@ -69,10 +69,10 @@ auto_discover_nfs
 usage() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
-    echo "LLM inference node deployment (NVIDIA Personal AI Router + ROCm 10.0 Llama + RyzenAdj)."
+    echo "LLM inference node deployment (NVIDIA Personal AI Router + LM Studio / Ollama + RyzenAdj)."
     echo ""
     echo "Options:"
-    echo "      --engine <engine>          PAIR engine backend: 'lmstudio' (ROCm 10.0 llama drop-in), 'ollama', or 'both' [default: ${PAIR_ENGINE}]"
+    echo "      --engine <engine>          PAIR engine backend: 'lmstudio' (stock LM Studio backend), 'ollama', or 'both' [default: ${PAIR_ENGINE}]"
     echo "      --pair-url <url>           Local PAIR API base URL [default: ${PAIR_LMSTUDIO_URL}]"
     echo "      --lemonade-url <url>       Local Lemonade API base URL [default: ${LEMONADE_URL}]"
     echo "      --skip-pair                Skip downloading/installing NVIDIA Personal AI Router"
@@ -251,13 +251,21 @@ if [ "${SKIP_PAIR}" != "true" ]; then
         fi
     fi
 
-    # Ensure container engine (podman or docker) is available for ROCm 10.0 llama-server
-    if ! command -v podman &>/dev/null && ! command -v docker &>/dev/null; then
-        log_info "Installing podman container engine for llama.cpp ROCm runtime..."
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq podman || log_warn "podman installation returned non-zero."
+    # Clean up legacy pair-llama-server and container multiplexer if present
+    log_info "Cleaning up any legacy llama-server Podman containers or custom multiplexers..."
+    pkill -f "pair_model_multiplexer" 2>/dev/null || true
+    for u in "teqonix" "turnstone" "root"; do
+        if id -u "${u}" &>/dev/null; then
+            sudo -u "${u}" podman ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(pair-llama-inst-|pair-llama-engine)' | xargs -r sudo -u "${u}" podman rm -f &>/dev/null || true
+        fi
+    done
+    rm -f /usr/local/bin/pair-model-multiplexer /usr/bin/pair-model-multiplexer 2>/dev/null || true
+    if [ -L "/usr/local/bin/lms" ] && [[ "$(readlink -f /usr/local/bin/lms)" == *"pair-llama-server"* ]]; then
+        rm -f /usr/local/bin/lms /usr/bin/lms
     fi
+    rm -f /usr/local/bin/pair-llama-server /usr/bin/pair-llama-server 2>/dev/null || true
 
-    # Ensure users teqonix and turnstone belong to render and video groups for ROCm GPU access
+    # Ensure users teqonix and turnstone belong to render and video groups for GPU access
     for u in "teqonix" "turnstone"; do
         if id -u "${u}" &>/dev/null; then
             usermod -aG render,video "${u}" 2>/dev/null || true
@@ -267,13 +275,7 @@ if [ "${SKIP_PAIR}" != "true" ]; then
         fi
     done
 
-    # Enable lingering for service user teqonix so rootless Podman user session stays active
-    loginctl enable-linger teqonix 2>/dev/null || true
-    if id -u teqonix &>/dev/null; then
-        systemctl start "user@$(id -u teqonix).service" 2>/dev/null || true
-    fi
-
-    # Ensure user home directories are accessible for shared model discovery and containers
+    # Ensure user home directories are accessible
     for u_home in "/home/teqonix" "/home/turnstone"; do
         if [ -d "${u_home}" ]; then
             chmod a+rx "${u_home}" 2>/dev/null || true
@@ -287,128 +289,31 @@ if [ "${SKIP_PAIR}" != "true" ]; then
         chmod 666 /dev/dri/* 2>/dev/null || true
     fi
 
-    # Install pair-llama-server runner script
-    PAIR_RUNNER_SRC=""
-    CANDIDATE_RUNNERS=(
-        "${SCRIPT_DIR}/nvidia_personal_ai_router/pair-llama-server"
-        "${REPO_ROOT}/.github/issues/bare_metal_migration/nvidia_personal_ai_router/pair-llama-server"
-    )
-    for cand_run in "${CANDIDATE_RUNNERS[@]}"; do
-        if [ -f "${cand_run}" ]; then
-            PAIR_RUNNER_SRC="${cand_run}"
-            break
+    # Ensure stock LM Studio CLI (lms) is available for teqonix
+    log_info "Verifying stock LM Studio CLI (lms)..."
+    LMS_REAL_BIN=""
+    if [ -d "/home/teqonix/.lmstudio/llmster" ]; then
+        LMS_REAL_BIN=$(find /home/teqonix/.lmstudio/llmster -name "lms" -type f 2>/dev/null | sort -V | tail -n 1 || true)
+    fi
+
+    if [ -z "${LMS_REAL_BIN}" ] || [ ! -x "${LMS_REAL_BIN}" ]; then
+        log_info "Stock LM Studio not detected in /home/teqonix/.lmstudio. Installing LM Studio CLI..."
+        sudo -u teqonix bash -c "curl -fsSL https://lmstudio.ai/install.sh | bash" || true
+        if [ -d "/home/teqonix/.lmstudio/llmster" ]; then
+            LMS_REAL_BIN=$(find /home/teqonix/.lmstudio/llmster -name "lms" -type f 2>/dev/null | sort -V | tail -n 1 || true)
         fi
-    done
+    fi
 
-    if [ -n "${PAIR_RUNNER_SRC}" ]; then
-        log_info "Installing pair-llama-server from ${PAIR_RUNNER_SRC} to /usr/local/bin..."
-        cp -f "${PAIR_RUNNER_SRC}" "/usr/local/bin/pair-llama-server"
-        chmod 755 "/usr/local/bin/pair-llama-server"
-        ln -sf "/usr/local/bin/pair-llama-server" "/usr/bin/pair-llama-server"
-        ln -sf "/usr/local/bin/pair-llama-server" "/usr/local/bin/lms"
-        ln -sf "/usr/local/bin/pair-llama-server" "/usr/bin/lms"
-
-        # Create user ~/.lmstudio/bin/lms symlinks so PAIR detect check passes unconditionally
-        for u_home in "/home/teqonix" "/root"; do
-            if [ -d "${u_home}" ]; then
-                mkdir -p "${u_home}/.lmstudio/bin"
-                ln -sf "/usr/local/bin/pair-llama-server" "${u_home}/.lmstudio/bin/lms"
-                if [ "${u_home}" = "/home/teqonix" ] && id -u teqonix &>/dev/null; then
-                    chown -R teqonix:teqonix "${u_home}/.lmstudio" 2>/dev/null || true
-                fi
-            fi
-        done
-        log_success "pair-llama-server and LMS drop-in wrappers installed."
+    if [ -n "${LMS_REAL_BIN}" ] && [ -x "${LMS_REAL_BIN}" ]; then
+        log_info "Found stock LM Studio binary at ${LMS_REAL_BIN}."
+        mkdir -p /home/teqonix/.lmstudio/bin
+        ln -sf "${LMS_REAL_BIN}" /home/teqonix/.lmstudio/bin/lms
+        chown -R teqonix:teqonix /home/teqonix/.lmstudio 2>/dev/null || true
+        ln -sf "${LMS_REAL_BIN}" /usr/local/bin/lms
+        ln -sf "${LMS_REAL_BIN}" /usr/bin/lms
+        log_success "Stock LM Studio CLI symlinked at /home/teqonix/.lmstudio/bin/lms and /usr/local/bin/lms."
     else
-        log_warn "pair-llama-server not found locally. Skipping runner copy."
-    fi
-
-    # Install pair-model-multiplexer (LM Studio Multi-Model OpenAI proxy)
-    PAIR_MUX_SRC=""
-    CANDIDATE_MUX=(
-        "${SCRIPT_DIR}/nvidia_personal_ai_router/pair_model_multiplexer.py"
-        "${REPO_ROOT}/.github/issues/bare_metal_migration/nvidia_personal_ai_router/pair_model_multiplexer.py"
-    )
-    for cand_mux in "${CANDIDATE_MUX[@]}"; do
-        if [ -f "${cand_mux}" ]; then
-            PAIR_MUX_SRC="${cand_mux}"
-            break
-        fi
-    done
-
-    if [ -n "${PAIR_MUX_SRC}" ]; then
-        log_info "Installing pair-model-multiplexer from ${PAIR_MUX_SRC} to /usr/local/bin..."
-        cp -f "${PAIR_MUX_SRC}" "/usr/local/bin/pair-model-multiplexer"
-        chmod 755 "/usr/local/bin/pair-model-multiplexer"
-        ln -sf "/usr/local/bin/pair-model-multiplexer" "/usr/bin/pair-model-multiplexer"
-        log_success "pair-model-multiplexer installed."
-    else
-        log_warn "pair_model_multiplexer.py not found locally. Skipping multiplexer copy."
-    fi
-
-    # Install /etc/turnstone/llama_rocm.conf template and configure resident models
-    mkdir -p /etc/turnstone /models
-    chmod 755 /etc/turnstone /models 2>/dev/null || true
-
-    if [ -d "/home/turnstone/models" ]; then
-        ln -sfn "/home/turnstone/models" /models/local 2>/dev/null || true
-    fi
-    if [ -d "/home/teqonix/.lmstudio/models" ]; then
-        ln -sfn "/home/teqonix/.lmstudio/models" /models/lmstudio 2>/dev/null || true
-    elif [ -d "/home/turnstone/.lmstudio/models" ]; then
-        ln -sfn "/home/turnstone/.lmstudio/models" /models/lmstudio 2>/dev/null || true
-    fi
-
-    CONF_EXAMPLE_SRC=""
-    CANDIDATE_CONFS=(
-        "${SCRIPT_DIR}/nvidia_personal_ai_router/llama_rocm.conf.example"
-        "${REPO_ROOT}/.github/issues/bare_metal_migration/nvidia_personal_ai_router/llama_rocm.conf.example"
-    )
-    for cand_c in "${CANDIDATE_CONFS[@]}"; do
-        if [ -f "${cand_c}" ]; then
-            CONF_EXAMPLE_SRC="${cand_c}"
-            break
-        fi
-    done
-
-    if [ -n "${CONF_EXAMPLE_SRC}" ]; then
-        cp -f "${CONF_EXAMPLE_SRC}" "/etc/turnstone/llama_rocm.conf.example"
-        chmod 644 "/etc/turnstone/llama_rocm.conf.example"
-
-        CONF_NEEDS_UPDATE=false
-        if [ "${FORCE_CONF}" = "true" ] || [ ! -f "/etc/turnstone/llama_rocm.conf" ]; then
-            CONF_NEEDS_UPDATE=true
-        else
-            # Self-heal if existing config points to non-existent model files while teqonix models exist
-            if grep -q "/home/turnstone/models" /etc/turnstone/llama_rocm.conf 2>/dev/null; then
-                EXISTING_CONF_VALID=false
-                while IFS= read -r line; do
-                    if [[ "${line}" =~ \"([^\"]+)\" ]]; then
-                        cand_path="${BASH_REMATCH[1]}"
-                        if [ -e "${cand_path}" ]; then
-                            EXISTING_CONF_VALID=true
-                            break
-                        fi
-                    fi
-                done < <(grep -E '^[[:space:]]*"[^"]+"' /etc/turnstone/llama_rocm.conf || true)
-                if [ "${EXISTING_CONF_VALID}" != "true" ]; then
-                    CONF_NEEDS_UPDATE=true
-                fi
-            fi
-        fi
-
-        if [ "${CONF_NEEDS_UPDATE}" = "true" ]; then
-            if [ -f "/etc/turnstone/llama_rocm.conf" ]; then
-                log_info "Backing up stale /etc/turnstone/llama_rocm.conf to /etc/turnstone/llama_rocm.conf.bak..."
-                cp -f "/etc/turnstone/llama_rocm.conf" "/etc/turnstone/llama_rocm.conf.bak"
-            fi
-            log_info "Deploying /etc/turnstone/llama_rocm.conf from template..."
-            cp -f "${CONF_EXAMPLE_SRC}" "/etc/turnstone/llama_rocm.conf"
-            chmod 644 "/etc/turnstone/llama_rocm.conf"
-            log_success "Created /etc/turnstone/llama_rocm.conf with Multi-Model Resident Stacking configuration."
-        else
-            log_info "Preserving existing /etc/turnstone/llama_rocm.conf (template updated at /etc/turnstone/llama_rocm.conf.example)."
-        fi
+        log_warn "Could not locate stock LM Studio binary. Please verify ~/.lmstudio installation."
     fi
 
     # Ensure nvpair-tui is accessible on standard PATH
@@ -422,14 +327,15 @@ if [ "${SKIP_PAIR}" != "true" ]; then
     fi
 
     # Step 4: Inject Custom PAIR Configurations
-    log_info "Step 4: Injecting custom PAIR manifest configurations (Engine: ${PAIR_ENGINE})..."
+    log_info "Step 4: Injecting PAIR manifest configurations (Engine: ${PAIR_ENGINE})..."
 
-    # 4a. LM Studio drop-in manifest (ROCm 10.0 Llama)
+    # 4a. Stock LM Studio manifest
     if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
         LMS_MANIFEST_SRC=""
         CANDIDATE_LMS_MANIFESTS=(
+            "${SCRIPT_DIR}/nvidia_personal_ai_router/stock_lmstudio.json"
+            "${REPO_ROOT}/.github/issues/bare_metal_migration/nvidia_personal_ai_router/stock_lmstudio.json"
             "${SCRIPT_DIR}/nvidia_personal_ai_router/ryzen_lmstudio.json"
-            "${REPO_ROOT}/.github/issues/bare_metal_migration/nvidia_personal_ai_router/ryzen_lmstudio.json"
         )
         for cand in "${CANDIDATE_LMS_MANIFESTS[@]}"; do
             if [ -f "${cand}" ]; then
@@ -438,24 +344,16 @@ if [ "${SKIP_PAIR}" != "true" ]; then
             fi
         done
 
-        if [ -z "${LMS_MANIFEST_SRC}" ]; then
-            log_info "Fetching ryzen_lmstudio.json at runtime from remote repository..."
-            REMOTE_LMS_URL="https://raw.githubusercontent.com/teqonix/turnstone-teqonix/main/.github/issues/bare_metal_migration/nvidia_personal_ai_router/ryzen_lmstudio.json"
-            TMP_LMS_MANIFEST="/tmp/ryzen_lmstudio.json"
-            if curl -sSfL "${REMOTE_LMS_URL}" -o "${TMP_LMS_MANIFEST}" 2>/dev/null; then
-                LMS_MANIFEST_SRC="${TMP_LMS_MANIFEST}"
-                log_success "Downloaded ryzen_lmstudio.json from remote."
-            fi
-        fi
-
         if [ -n "${LMS_MANIFEST_SRC}" ]; then
-            log_info "Found ryzen_lmstudio.json at: ${LMS_MANIFEST_SRC}"
+            log_info "Deploying LM Studio manifest from ${LMS_MANIFEST_SRC}..."
             mkdir -p "/opt/PAIR/resources/services/nvpair-engine-manager/manifests"
             cp -f "${LMS_MANIFEST_SRC}" "/opt/PAIR/resources/services/nvpair-engine-manager/manifests/lmstudio.json"
+            rm -f "/opt/PAIR/resources/services/nvpair-engine-manager/manifests/ryzen_lmstudio.json" 2>/dev/null || true
 
             if [ -d "/opt/PAIR/resources/cli-bin" ]; then
                 mkdir -p "/opt/PAIR/resources/cli-bin/manifests"
                 cp -f "${LMS_MANIFEST_SRC}" "/opt/PAIR/resources/cli-bin/manifests/lmstudio.json"
+                rm -f "/opt/PAIR/resources/cli-bin/manifests/ryzen_lmstudio.json" 2>/dev/null || true
             fi
 
             for u_home in "/home/teqonix" "/root"; do
@@ -464,16 +362,17 @@ if [ "${SKIP_PAIR}" != "true" ]; then
                     u_engines="${u_home}/.config/Nvidia Corporation/Personal AI Router/engines"
                     mkdir -p "${u_manifests}" "${u_engines}"
                     cp -f "${LMS_MANIFEST_SRC}" "${u_manifests}/lmstudio.json"
+                    rm -f "${u_manifests}/ryzen_lmstudio.json" 2>/dev/null || true
                     # Pin port 1235 in engine runtime config for LM Studio
                     echo '{"engine":"lmstudio","runtime":{"port":1235}}' > "${u_engines}/lmstudio.json"
                     if [ "${u_home}" = "/home/teqonix" ] && id -u teqonix &>/dev/null; then
                         chown -R teqonix:teqonix "${u_home}/.config"
                     fi
-                    log_success "Injected LM Studio drop-in manifest and port 1235 engine config for ${u_home}"
+                    log_success "Injected LM Studio manifest and port 1235 runtime config for ${u_home}"
                 fi
             done
         else
-            log_warn "ryzen_lmstudio.json not found. Skipping LM Studio manifest injection."
+            log_warn "stock_lmstudio.json not found. Skipping LM Studio manifest injection."
         fi
     fi
 
@@ -491,18 +390,8 @@ if [ "${SKIP_PAIR}" != "true" ]; then
             fi
         done
 
-        if [ -z "${OLLAMA_MANIFEST_SRC}" ]; then
-            log_info "Fetching ryzen_ollama.json at runtime from remote repository..."
-            REMOTE_OLLAMA_URL="https://raw.githubusercontent.com/teqonix/turnstone-teqonix/main/.github/issues/bare_metal_migration/nvidia_personal_ai_router/ryzen_ollama.json"
-            TMP_OLLAMA_MANIFEST="/tmp/ryzen_ollama.json"
-            if curl -sSfL "${REMOTE_OLLAMA_URL}" -o "${TMP_OLLAMA_MANIFEST}" 2>/dev/null; then
-                OLLAMA_MANIFEST_SRC="${TMP_OLLAMA_MANIFEST}"
-                log_success "Downloaded ryzen_ollama.json from remote."
-            fi
-        fi
-
         if [ -n "${OLLAMA_MANIFEST_SRC}" ]; then
-            log_info "Found ryzen_ollama.json at: ${OLLAMA_MANIFEST_SRC}"
+            log_info "Deploying Ollama manifest from ${OLLAMA_MANIFEST_SRC}..."
             mkdir -p "/opt/PAIR/resources/services/nvpair-engine-manager/manifests"
             cp -f "${OLLAMA_MANIFEST_SRC}" "/opt/PAIR/resources/services/nvpair-engine-manager/manifests/ryzen_ollama.json"
 
@@ -547,35 +436,11 @@ if [ "${SKIP_TMUX_DAEMON}" != "true" ]; then
         fi
     done
 
-    if [ -z "${NVPAIR_INSTALLER}" ]; then
-        log_info "Fetching install_nvpair_service.sh at runtime from remote repository..."
-        REMOTE_INSTALLER_URL="https://raw.githubusercontent.com/teqonix/turnstone-teqonix/main/.github/issues/bare_metal_migration/nvidia_personal_ai_router/install_nvpair_service.sh"
-        TMP_INSTALLER="/tmp/install_nvpair_service.sh"
-        if curl -sSfL "${REMOTE_INSTALLER_URL}" -o "${TMP_INSTALLER}" 2>/dev/null; then
-            NVPAIR_INSTALLER="${TMP_INSTALLER}"
-            log_success "Downloaded install_nvpair_service.sh from remote."
-        fi
-    fi
-
     if [ -n "${NVPAIR_INSTALLER}" ]; then
         bash "${NVPAIR_INSTALLER}" --user "teqonix"
     else
-        log_error "Failed to locate or download install_nvpair_service.sh."
+        log_error "Failed to locate install_nvpair_service.sh."
         exit 1
-    fi
-
-    if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
-        log_info "Synchronizing and restarting PAIR ROCm Llama runner (pair-llama-server)..."
-        # Stop existing containers & multiplexers
-        sudo -u teqonix XDG_RUNTIME_DIR="/run/user/$(id -u teqonix)" /usr/local/bin/pair-llama-server stop 2>/dev/null || true
-        # Clean up any lingering containers
-        sudo -u teqonix podman ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(pair-llama-inst-|pair-llama-engine)' | xargs -r sudo -u teqonix podman rm -f &>/dev/null || true
-        pkill -f "pair_model_multiplexer" 2>/dev/null || true
-
-        # Ensure engine config is pinned to port 1235 for teqonix
-        if [ -d "/home/teqonix/.config/Nvidia Corporation/Personal AI Router/engines" ]; then
-            echo '{"engine":"lmstudio","runtime":{"port":1235}}' | sudo -u teqonix tee '/home/teqonix/.config/Nvidia Corporation/Personal AI Router/engines/lmstudio.json' >/dev/null
-        fi
     fi
 
     # Restart nvpair.service to reload manifests and initiate engine manager
@@ -605,9 +470,17 @@ if [ "${SKIP_TMUX_DAEMON}" != "true" ]; then
         done
 
         if [ "${EM_STARTED}" != true ]; then
-            log_warn "nvpair-engine-manager control plane not ready. Starting pair-llama-server directly..."
-            sudo -u teqonix XDG_RUNTIME_DIR="/run/user/$(id -u teqonix)" /usr/local/bin/pair-llama-server start
+            log_warn "nvpair-engine-manager control plane not ready. Starting LM Studio server directly..."
+            sudo -u teqonix /home/teqonix/.lmstudio/bin/lms server start --port 1235 --bind 0.0.0.0 --cors 2>/dev/null || true
         fi
+
+        # Preload target resident models into stock LM Studio
+        log_info "Preloading resident LLM models into LM Studio..."
+        TARGET_MODELS=("nvidia/nemotron-3-nano-4b" "gemma-4-31b" "qwen3.8-27b")
+        for mdl in "${TARGET_MODELS[@]}"; do
+            log_info "Loading ${mdl} via lms CLI..."
+            sudo -u teqonix /home/teqonix/.lmstudio/bin/lms load "${mdl}" --gpu max -y 2>/dev/null || log_warn "Failed to load ${mdl} (may already be loaded or downloading)."
+        done
     fi
 else
     log_info "Step 5: Skipping nvpair tmux daemon setup (--skip-tmux-daemon specified)."
@@ -616,11 +489,11 @@ fi
 # Step 6: Verify Local Inference Endpoints
 log_info "Step 6: Verifying local inference endpoints..."
 
-# Check LM Studio drop-in endpoint if selected (port 1235)
+# Check LM Studio endpoint if selected (port 1235)
 if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
     LMS_READY=false
     for _attempt in {1..30}; do
-        if (curl -sf "${PAIR_LMSTUDIO_URL}/models" &>/dev/null 2>&1 || curl -sf "http://127.0.0.1:1235/v1/models" &>/dev/null 2>&1) && curl -sf "http://127.0.0.1:1235/api/v1/models" &>/dev/null 2>&1; then
+        if curl -sf "http://127.0.0.1:1235/v1/models" &>/dev/null && curl -sf "http://127.0.0.1:1235/api/v1/models" &>/dev/null; then
             LMS_READY=true
             break
         fi
@@ -628,7 +501,7 @@ if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
     done
 
     if [ "${LMS_READY}" = true ]; then
-        log_success "PAIR LM Studio (ROCm 10.0 llama) endpoint is active on port 1235."
+        log_success "Stock LM Studio endpoint is active on port 1235."
         DETECTED_MODELS=$(curl -sf "http://127.0.0.1:1235/v1/models" 2>/dev/null | jq -r '.data[].id' 2>/dev/null | tr '\n' ' ' || true)
         if [ -n "${DETECTED_MODELS}" ]; then
             log_info "Active resident models on port 1235: ${DETECTED_MODELS}"
@@ -655,7 +528,7 @@ if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
         for _proxy_attempt in {1..15}; do
             TEST_OUT=$(curl -sf http://127.0.0.1:1234/v1/chat/completions \
                 -H "Content-Type: application/json" \
-                -d '{"model": "nemotron-nano-4b", "messages": [{"role": "user", "content": "PING"}], "max_tokens": 5}' 2>/dev/null || true)
+                -d '{"model": "nvidia/nemotron-3-nano-4b", "messages": [{"role": "user", "content": "PING"}], "max_tokens": 5}' 2>/dev/null || true)
             if [ -n "${TEST_OUT}" ] && echo "${TEST_OUT}" | jq -e '.choices[0].message' &>/dev/null; then
                 PROXY_READY=true
                 break
@@ -669,7 +542,7 @@ if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
             log_warn "lmstudio-proxy (port 1234) inference pass-through not yet responding (cluster discovery in progress)."
         fi
     else
-        log_warn "PAIR LM Studio endpoint not yet responding on port 1235."
+        log_warn "Stock LM Studio endpoint not yet responding on port 1235."
     fi
 fi
 
@@ -817,10 +690,10 @@ LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || hostname -i 2>/dev/null 
 echo -e "${GREEN}=================================================================${NC}"
 echo -e "${GREEN}  LLM Inference Node (AMD Ryzen AI Halo) Provisioned!          ${NC}"
 echo -e "${GREEN}=================================================================${NC}"
-echo -e "Node role: LLM inference server (NVIDIA PAIR + ROCm 10.0 Llama / Ollama)"
+echo -e "Node role: LLM inference server (NVIDIA PAIR + LM Studio / Ollama)"
 if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
-    echo -e "PAIR Engine (LM Studio alias): http://${LAN_IP}:1235/v1 (ROCm 10.0 multi-model resident stack)"
-    echo -e "Engine Configuration:          /etc/turnstone/llama_rocm.conf"
+    echo -e "PAIR Engine (LM Studio):       http://${LAN_IP}:1235/v1 (LM Studio stock engine)"
+    echo -e "PAIR Model Proxy:              http://${LAN_IP}:1234/v1"
 fi
 if [ "${PAIR_ENGINE}" = "ollama" ] || [ "${PAIR_ENGINE}" = "both" ]; then
     echo -e "PAIR Ollama endpoint:          http://${LAN_IP}:11434"
