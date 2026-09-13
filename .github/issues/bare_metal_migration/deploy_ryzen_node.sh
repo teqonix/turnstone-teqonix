@@ -41,6 +41,7 @@ NFS_SERVER="${NFS_SERVER:-silo-14.lan}"
 NFS_SHARE="${NFS_SHARE:-/mnt/silo-14/ai-playground}"
 MOUNT_POINT="${MOUNT_POINT:-/home/turnstone/silo-14/ai-playground}"
 SKIP_NFS="${SKIP_NFS:-false}"
+FORCE_CONF="${FORCE_CONF:-false}"
 
 # Auto-discover NFS server / share from secret files if present
 auto_discover_nfs() {
@@ -126,6 +127,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-nfs)
             SKIP_NFS="true"
+            shift
+            ;;
+        --force-conf)
+            FORCE_CONF="true"
             shift
             ;;
         -h|--help)
@@ -268,6 +273,13 @@ if [ "${SKIP_PAIR}" != "true" ]; then
         systemctl start "user@$(id -u teqonix).service" 2>/dev/null || true
     fi
 
+    # Ensure user home directories are accessible for shared model discovery and containers
+    for u_home in "/home/teqonix" "/home/turnstone"; do
+        if [ -d "${u_home}" ]; then
+            chmod a+rx "${u_home}" 2>/dev/null || true
+        fi
+    done
+
     if [ -e "/dev/kfd" ]; then
         chmod 666 /dev/kfd 2>/dev/null || true
     fi
@@ -341,7 +353,9 @@ if [ "${SKIP_PAIR}" != "true" ]; then
     if [ -d "/home/turnstone/models" ]; then
         ln -sfn "/home/turnstone/models" /models/local 2>/dev/null || true
     fi
-    if [ -d "/home/turnstone/.lmstudio/models" ]; then
+    if [ -d "/home/teqonix/.lmstudio/models" ]; then
+        ln -sfn "/home/teqonix/.lmstudio/models" /models/lmstudio 2>/dev/null || true
+    elif [ -d "/home/turnstone/.lmstudio/models" ]; then
         ln -sfn "/home/turnstone/.lmstudio/models" /models/lmstudio 2>/dev/null || true
     fi
 
@@ -360,8 +374,35 @@ if [ "${SKIP_PAIR}" != "true" ]; then
     if [ -n "${CONF_EXAMPLE_SRC}" ]; then
         cp -f "${CONF_EXAMPLE_SRC}" "/etc/turnstone/llama_rocm.conf.example"
         chmod 644 "/etc/turnstone/llama_rocm.conf.example"
-        if [ ! -f "/etc/turnstone/llama_rocm.conf" ]; then
-            log_info "Deploying default /etc/turnstone/llama_rocm.conf from template..."
+
+        CONF_NEEDS_UPDATE=false
+        if [ "${FORCE_CONF}" = "true" ] || [ ! -f "/etc/turnstone/llama_rocm.conf" ]; then
+            CONF_NEEDS_UPDATE=true
+        else
+            # Self-heal if existing config points to non-existent model files while teqonix models exist
+            if grep -q "/home/turnstone/models" /etc/turnstone/llama_rocm.conf 2>/dev/null; then
+                EXISTING_CONF_VALID=false
+                while IFS= read -r line; do
+                    if [[ "${line}" =~ \"([^\"]+)\" ]]; then
+                        cand_path="${BASH_REMATCH[1]}"
+                        if [ -e "${cand_path}" ]; then
+                            EXISTING_CONF_VALID=true
+                            break
+                        fi
+                    fi
+                done < <(grep -E '^[[:space:]]*"[^"]+"' /etc/turnstone/llama_rocm.conf || true)
+                if [ "${EXISTING_CONF_VALID}" != "true" ]; then
+                    CONF_NEEDS_UPDATE=true
+                fi
+            fi
+        fi
+
+        if [ "${CONF_NEEDS_UPDATE}" = "true" ]; then
+            if [ -f "/etc/turnstone/llama_rocm.conf" ]; then
+                log_info "Backing up stale /etc/turnstone/llama_rocm.conf to /etc/turnstone/llama_rocm.conf.bak..."
+                cp -f "/etc/turnstone/llama_rocm.conf" "/etc/turnstone/llama_rocm.conf.bak"
+            fi
+            log_info "Deploying /etc/turnstone/llama_rocm.conf from template..."
             cp -f "${CONF_EXAMPLE_SRC}" "/etc/turnstone/llama_rocm.conf"
             chmod 644 "/etc/turnstone/llama_rocm.conf"
             log_success "Created /etc/turnstone/llama_rocm.conf with Multi-Model Resident Stacking configuration."
@@ -521,6 +562,23 @@ if [ "${SKIP_TMUX_DAEMON}" != "true" ]; then
         log_error "Failed to locate or download install_nvpair_service.sh."
         exit 1
     fi
+
+    if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
+        log_info "Synchronizing and restarting PAIR ROCm Llama runner (pair-llama-server)..."
+        # Stop existing containers & multiplexers
+        sudo -u teqonix XDG_RUNTIME_DIR="/run/user/$(id -u teqonix)" /usr/local/bin/pair-llama-server stop 2>/dev/null || true
+        # Clean up any lingering containers
+        sudo -u teqonix podman ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(pair-llama-inst-|pair-llama-engine)' | xargs -r sudo -u teqonix podman rm -f &>/dev/null || true
+        pkill -f "pair_model_multiplexer" 2>/dev/null || true
+
+        # Start pair-llama-server as teqonix
+        log_info "Starting resident multi-model stack under service user 'teqonix'..."
+        sudo -u teqonix XDG_RUNTIME_DIR="/run/user/$(id -u teqonix)" /usr/local/bin/pair-llama-server start
+    fi
+
+    # Restart nvpair.service to reload manifests and initiate model discovery sweep
+    log_info "Restarting nvpair.service to discover local engine and models..."
+    systemctl restart nvpair.service 2>/dev/null || true
 else
     log_info "Step 5: Skipping nvpair tmux daemon setup (--skip-tmux-daemon specified)."
 fi
@@ -531,12 +589,12 @@ log_info "Step 6: Verifying local inference endpoints..."
 # Check LM Studio drop-in endpoint if selected (port 1235)
 if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
     LMS_READY=false
-    for _attempt in {1..10}; do
-        if curl -sf "${PAIR_LMSTUDIO_URL}/models" &>/dev/null 2>&1 || curl -sf "http://127.0.0.1:1235/v1/models" &>/dev/null 2>&1; then
+    for _attempt in {1..30}; do
+        if (curl -sf "${PAIR_LMSTUDIO_URL}/models" &>/dev/null 2>&1 || curl -sf "http://127.0.0.1:1235/v1/models" &>/dev/null 2>&1) && curl -sf "http://127.0.0.1:1235/api/v1/models" &>/dev/null 2>&1; then
             LMS_READY=true
             break
         fi
-        sleep 1
+        sleep 2
     done
 
     if [ "${LMS_READY}" = true ]; then
@@ -545,8 +603,23 @@ if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
         if [ -n "${DETECTED_MODELS}" ]; then
             log_info "Active resident models on port 1235: ${DETECTED_MODELS}"
         fi
+
+        # Check PAIR engine manager inventory
+        EM_MODELS=""
+        for _em_attempt in {1..15}; do
+            EM_MODELS=$(curl -sf "http://127.0.0.1:14322/v1/models" 2>/dev/null | jq -r '.modelsByEngine.lmstudio[]?' 2>/dev/null | tr '\n' ' ' || true)
+            if [ -n "${EM_MODELS}" ]; then
+                break
+            fi
+            sleep 2
+        done
+        if [ -n "${EM_MODELS}" ]; then
+            log_success "nvpair-engine-manager (port 14322) registered models: ${EM_MODELS}"
+        else
+            log_warn "nvpair-engine-manager has not yet populated lmstudio models (scan in progress)."
+        fi
     else
-        log_warn "PAIR LM Studio endpoint not yet responding on port 1235 (will start with nvpair tmux session)."
+        log_warn "PAIR LM Studio endpoint not yet responding on port 1235."
     fi
 fi
 

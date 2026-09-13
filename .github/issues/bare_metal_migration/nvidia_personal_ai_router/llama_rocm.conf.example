@@ -20,9 +20,9 @@
 # llama.cpp automatically links and loads the remaining shards.
 
 MODELS=(
-    "/home/teqonix/.lmstudio/models/lmstudio-community/gemma-4-31B-it-QAT-GGUF"
-    "/home/teqonix/.lmstudio/models/lmstudio-community/Qwen3.8-27B-GGUF"
-    "/home/teqonix/.lmstudio/models/lmstudio-community/NVIDIA-Nemotron-3-Nano-4B-GGUF"
+    "/home/teqonix/.lmstudio/models/lmstudio-community/gemma-4-31B-it-QAT-GGUF/gemma-4-31B-it-QAT-Q4_0.gguf"
+    "/home/teqonix/.lmstudio/models/lmstudio-community/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf"
+    "/home/teqonix/.lmstudio/models/lmstudio-community/NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q4_K_M.gguf"
 )
 
 # -----------------------------------------------------------------------------

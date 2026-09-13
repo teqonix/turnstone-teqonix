@@ -75,7 +75,7 @@ find_models_dir() {
     # First pass: find a directory that actually contains .gguf files
     for dir in "${candidates[@]}"; do
         if [ -n "${dir}" ] && [ -d "${dir}" ] && [ -r "${dir}" ]; then
-            if find "${dir}" -maxdepth 6 -type f -iname "*.gguf" ! -iname "*mtp*" 2>/dev/null | grep -q .; then
+            if find "${dir}" -maxdepth 6 -type f -iname "*.gguf" ! -iname "*mtp*" ! -iname "*mmproj*" 2>/dev/null | grep -q .; then
                 echo "${dir}"
                 return 0
             fi
@@ -102,21 +102,21 @@ find_model_file() {
     if [ -d "${RESOLVED_MODELS_DIR}" ]; then
         # Priority 1: Qwen / Flash Next GGUF
         local qwen_candidate
-        qwen_candidate="$(find "${RESOLVED_MODELS_DIR}" -maxdepth 6 -type f -iname "*qwen*.gguf" ! -iname "*mtp*" 2>/dev/null | sort | head -n 1 || true)"
+        qwen_candidate="$(find "${RESOLVED_MODELS_DIR}" -maxdepth 6 -type f -iname "*qwen*.gguf" ! -iname "*mtp*" ! -iname "*mmproj*" 2>/dev/null | sort | head -n 1 || true)"
         if [ -n "${qwen_candidate}" ]; then
             echo "${qwen_candidate}"
             return 0
         fi
         # Priority 2: DeepSeek GGUF
         local ds_candidate
-        ds_candidate="$(find "${RESOLVED_MODELS_DIR}" -maxdepth 6 -type f -iname "*deepseek*.gguf" ! -iname "*mtp*" 2>/dev/null | sort | head -n 1 || true)"
+        ds_candidate="$(find "${RESOLVED_MODELS_DIR}" -maxdepth 6 -type f -iname "*deepseek*.gguf" ! -iname "*mtp*" ! -iname "*mmproj*" 2>/dev/null | sort | head -n 1 || true)"
         if [ -n "${ds_candidate}" ]; then
             echo "${ds_candidate}"
             return 0
         fi
-        # Priority 3: Any GGUF (excluding MTP sidecars)
+        # Priority 3: Any GGUF (excluding MTP sidecars and multimodal projectors)
         local any_gguf
-        any_gguf="$(find "${RESOLVED_MODELS_DIR}" -maxdepth 6 -type f -iname "*.gguf" ! -iname "*mtp*" 2>/dev/null | sort | head -n 1 || true)"
+        any_gguf="$(find "${RESOLVED_MODELS_DIR}" -maxdepth 6 -type f -iname "*.gguf" ! -iname "*mtp*" ! -iname "*mmproj*" 2>/dev/null | sort | head -n 1 || true)"
         if [ -n "${any_gguf}" ]; then
             echo "${any_gguf}"
             return 0
@@ -177,10 +177,10 @@ resolve_model_entry() {
         echo "${pattern}"
         return 0
     fi
-    # If directory, find first gguf
+    # If directory, find first gguf (excluding MTP and mmproj)
     if [ -d "${pattern}" ]; then
         local cand
-        cand="$(find "${pattern}" -maxdepth 4 -type f -iname "*.gguf" ! -iname "*mtp*" 2>/dev/null | sort | head -n 1 || true)"
+        cand="$(find "${pattern}" -maxdepth 4 -type f -iname "*.gguf" ! -iname "*mtp*" ! -iname "*mmproj*" 2>/dev/null | sort | head -n 1 || true)"
         if [ -n "${cand}" ]; then
             echo "${cand}"
             return 0
@@ -623,7 +623,7 @@ stop_server() {
         fi
         rm -f "${pid_file}"
     fi
-    pkill -f "pair_model_multiplexer.*--port ${PORT}" 2>/dev/null || true
+    pkill -f "pair_model_multiplexer" 2>/dev/null || true
     local port_pids
     port_pids="$(ss -tulpn "sport = :${PORT}" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 || true)"
     if [ -n "${port_pids}" ]; then
@@ -635,9 +635,9 @@ stop_server() {
 
     # 2. Stop container instances
     if [ "${engine}" != "none" ]; then
-        echo "[INFO] Stopping ROCm llama-server containers for port ${PORT}..."
+        echo "[INFO] Stopping ROCm llama-server containers..."
         local containers_to_stop
-        containers_to_stop="$("${engine}" ps -a --format '{{.Names}}' | grep -E "^(pair-llama-inst-${PORT}-|pair-llama-engine-${PORT}$|pair-llama-engine$)" || true)"
+        containers_to_stop="$("${engine}" ps -a --format '{{.Names}}' | grep -E "^(pair-llama-inst-|pair-llama-engine)" || true)"
         if [ -n "${containers_to_stop}" ]; then
             echo "${containers_to_stop}" | xargs -r "${engine}" stop &>/dev/null || true
             echo "${containers_to_stop}" | xargs -r "${engine}" rm -f &>/dev/null || true
