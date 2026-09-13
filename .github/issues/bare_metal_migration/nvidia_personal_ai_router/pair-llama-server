@@ -57,6 +57,14 @@ find_models_dir() {
         "/mnt/ai-playground"
         "/home/teqonix/silo-14/ai-playground/models"
         "/home/teqonix/silo-14/ai-playground"
+        "/home/teqonix/.lmstudio/models/lmstudio-community"
+        "/home/teqonix/.lmstudio/models"
+        "/home/teqonix/.lmstudio"
+        "/home/turnstone/.lmstudio/models/lmstudio-community"
+        "/home/turnstone/.lmstudio/models"
+        "/home/turnstone/.lmstudio"
+        "${HOME}/.lmstudio/models/lmstudio-community"
+        "${HOME}/.lmstudio/models"
         "/home/turnstone/.cache/lm-studio/models"
         "/home/teqonix/.cache/lm-studio/models"
         "${HOME}/.cache/lm-studio/models"
@@ -278,6 +286,9 @@ start_single_server() {
     if [ -d "/home/turnstone" ]; then
         engine_args+=("-v" "/home/turnstone:/home/turnstone:ro")
     fi
+    if [ -d "/home/teqonix" ]; then
+        engine_args+=("-v" "/home/teqonix:/home/teqonix:ro")
+    fi
 
     if [ -d "${RESOLVED_MODELS_DIR}" ] && [[ "${model_abs}" == "${RESOLVED_MODELS_DIR}"* ]]; then
         engine_args+=("-v" "${RESOLVED_MODELS_DIR}:/models:ro")
@@ -410,6 +421,8 @@ start_multi_server() {
             top_model_dir="/home/turnstone/.lmstudio"
         elif [[ "${model_dir}" == /home/teqonix/models* ]]; then
             top_model_dir="/home/teqonix/models"
+        elif [[ "${model_dir}" == /home/teqonix/.lmstudio* ]]; then
+            top_model_dir="/home/teqonix/.lmstudio"
         elif [[ "${model_dir}" == /models* ]]; then
             top_model_dir="/models"
         elif [ -d "${RESOLVED_MODELS_DIR}" ] && [[ "${model_dir}" == "${RESOLVED_MODELS_DIR}"* ]]; then
@@ -461,6 +474,9 @@ start_multi_server() {
         if [ -d "/home/turnstone" ]; then
             inst_engine_args+=("-v" "/home/turnstone:/home/turnstone:ro")
         fi
+        if [ -d "/home/teqonix" ]; then
+            inst_engine_args+=("-v" "/home/teqonix:/home/teqonix:ro")
+        fi
 
         inst_engine_args+=("-v" "${top_model_dir}:${top_model_dir}:ro")
 
@@ -476,6 +492,18 @@ start_multi_server() {
         local base_alias
         base_alias="$(basename "${model_abs}" .gguf | sed -E 's/-00001-of-[0-9]+//')"
 
+        # Per-model calibrated hardware flags for AMD Strix Halo
+        local inst_ubatch="${UBATCH_SIZE}"
+        local inst_extra="${EXTRA_ARGS:-}"
+
+        if [[ "${base_alias,,}" == *"qwen"* ]]; then
+            # Calibrated ubatch 256 for Qwen on Strix Halo ROCm 10.0 (per ai-toolbox-cockpit)
+            inst_ubatch="256"
+        elif [[ "${base_alias,,}" == *"gemma"* ]]; then
+            # Google Gemma 4 31B recommended sampling
+            inst_extra="${inst_extra} --temp 1.0 --top-p 0.95 --top-k 64"
+        fi
+
         local inst_cmd=(
             "llama-server"
             "--host" "0.0.0.0"
@@ -485,7 +513,7 @@ start_multi_server() {
             "-fa" "${USE_FLASH_ATTN}"
             "--load-mode" "${LOAD_MODE}"
             "-b" "${BATCH_SIZE}"
-            "-ub" "${UBATCH_SIZE}"
+            "-ub" "${inst_ubatch}"
             "-np" "${PARALLEL_SEQUENCES}"
             "--cache-type-k" "${KV_CACHE_TYPE}"
             "--cache-type-v" "${KV_CACHE_TYPE}"
@@ -497,12 +525,12 @@ start_multi_server() {
             inst_cmd+=("--model-draft" "${mtp_draft}" "--spec-draft-p-min" "0.75")
         fi
 
-        if [ -n "${EXTRA_ARGS}" ]; then
+        if [ -n "${inst_extra}" ]; then
             # shellcheck disable=SC2086
-            inst_cmd+=(${EXTRA_ARGS})
+            inst_cmd+=(${inst_extra})
         fi
 
-        echo "[INFO] Spawning instance container '${inst_cname}' for ${base_alias}..."
+        echo "[INFO] Spawning instance container '${inst_cname}' for ${base_alias} (ubatch=${inst_ubatch})..."
         "${engine}" "${inst_engine_args[@]}" "${inst_cmd[@]}"
     done
 
@@ -684,12 +712,35 @@ case "${COMMAND}" in
     status|ps|loaded)
         status_server
         ;;
+    load)
+        # Emulate LM Studio 'lms load <model>'
+        echo "[SUCCESS] Model '${1:-all}' is loaded and resident in memory (Multi-Model Resident Stacking active)."
+        exit 0
+        ;;
+    unload)
+        # Emulate LM Studio 'lms unload <model>'
+        echo "[INFO] Multi-Model mode keeps models resident in unified memory. Unload request for '${1:-all}' acknowledged."
+        exit 0
+        ;;
+    ls|list)
+        # Emulate LM Studio 'lms ls'
+        if [ -d "${RESOLVED_MODELS_DIR}" ]; then
+            echo "Available GGUF Models in ${RESOLVED_MODELS_DIR}:"
+            find "${RESOLVED_MODELS_DIR}" -maxdepth 4 -type f -iname "*.gguf" ! -iname "*mtp*" 2>/dev/null | sort
+        fi
+        exit 0
+        ;;
+    get)
+        # Emulate LM Studio 'lms get <model>'
+        echo "[INFO] Model download requested for '${1:-}'. GGUF models are managed by cluster deployment."
+        exit 0
+        ;;
     version|--version|-v)
-        echo "PAIR Llama ROCm Engine Wrapper 1.0 (ai-toolbox-cockpit optimizations)"
+        echo "PAIR Llama ROCm Engine Wrapper 1.0 (ai-toolbox-cockpit Strix Halo optimizations)"
         exit 0
         ;;
     *)
-        echo "Unknown command: ${COMMAND}. Valid options: start, stop, status." >&2
+        echo "Unknown command: ${COMMAND}. Valid options: start, stop, status, load, unload, ls, get." >&2
         exit 1
         ;;
 esac

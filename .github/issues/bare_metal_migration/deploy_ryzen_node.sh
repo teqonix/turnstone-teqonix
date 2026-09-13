@@ -419,13 +419,15 @@ if [ "${SKIP_PAIR}" != "true" ]; then
 
             for u_home in "/home/teqonix" "/root"; do
                 if [ -d "${u_home}" ]; then
-                    u_dir="${u_home}/.config/Nvidia Corporation/Personal AI Router/manifests"
-                    mkdir -p "${u_dir}"
-                    cp -f "${LMS_MANIFEST_SRC}" "${u_dir}/lmstudio.json"
+                    for sub in "engines" "manifests"; do
+                        u_dir="${u_home}/.config/Nvidia Corporation/Personal AI Router/${sub}"
+                        mkdir -p "${u_dir}"
+                        cp -f "${LMS_MANIFEST_SRC}" "${u_dir}/lmstudio.json"
+                    done
                     if [ "${u_home}" = "/home/teqonix" ] && id -u teqonix &>/dev/null; then
                         chown -R teqonix:teqonix "${u_home}/.config"
                     fi
-                    log_success "Injected LM Studio drop-in manifest to: ${u_dir}/lmstudio.json"
+                    log_success "Injected LM Studio drop-in manifest to engines/ and manifests/ for ${u_home}"
                 fi
             done
         else
@@ -469,13 +471,15 @@ if [ "${SKIP_PAIR}" != "true" ]; then
 
             for u_home in "/home/teqonix" "/root"; do
                 if [ -d "${u_home}" ]; then
-                    u_dir="${u_home}/.config/Nvidia Corporation/Personal AI Router/manifests"
-                    mkdir -p "${u_dir}"
-                    cp -f "${OLLAMA_MANIFEST_SRC}" "${u_dir}/ryzen_ollama.json"
+                    for sub in "engines" "manifests"; do
+                        u_dir="${u_home}/.config/Nvidia Corporation/Personal AI Router/${sub}"
+                        mkdir -p "${u_dir}"
+                        cp -f "${OLLAMA_MANIFEST_SRC}" "${u_dir}/ryzen_ollama.json"
+                    done
                     if [ "${u_home}" = "/home/teqonix" ] && id -u teqonix &>/dev/null; then
                         chown -R teqonix:teqonix "${u_home}/.config"
                     fi
-                    log_success "Injected Ollama manifest to: ${u_dir}/ryzen_ollama.json"
+                    log_success "Injected Ollama manifest to engines/ and manifests/ for ${u_home}"
                 fi
             done
         else

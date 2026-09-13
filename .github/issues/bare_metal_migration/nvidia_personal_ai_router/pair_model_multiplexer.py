@@ -80,6 +80,8 @@ def generate_aliases_for_model(model_id: str) -> list[str]:
             "gemma-4-31b-it",
             "gemma-4-31b-it-mlx",
             "gemma-4-31b-it-qat",
+            "gemma-4-31B-it-QAT-GGUF",
+            "gemma-4-31b-it-qat-gguf",
             "gemma4:31b-mlx",
         ])
     elif fam == "qwen":
@@ -89,19 +91,30 @@ def generate_aliases_for_model(model_id: str) -> list[str]:
             "qwen/qwen3.8-27b",
             "qwen3.8:27b-mlx",
             "qwen-27b",
+            "Qwen3.8-27B-GGUF",
+            "qwen3.8-27b-gguf",
             "Qwen3.8-27B-ROCmFP4-FAST",
             "Qwen3.8-27B-ROCmFP4-STRIX_LEAN",
         ])
     elif fam == "nemotron":
         aliases.extend([
-            "nvidia/nemotron-3-nano-4b",
+            "nemotron-nano-4b",
             "nemotron-3-nano-4b",
+            "nvidia/nemotron-nano-4b",
+            "nvidia/nemotron-3-nano-4b",
             "nemotron-4b",
             "nemotron",
+            "nemotron-nano",
+            "NVIDIA-Nemotron-3-Nano-4B-GGUF",
+            "nvidia-nemotron-3-nano-4b-gguf",
             "NVIDIA-Nemotron-3-Nano-4B-Q4_K_M",
         ])
     elif fam == "ministral":
         aliases.extend([
+            "ministral-3-3b",
+            "ministral-3-3b-instruct",
+            "ministral-3-3B-Instruct-2512-GGUF",
+            "ministral-3-3b-instruct-2512-gguf",
             "mistralai/ministral-3-14b",
             "ministral-3-14b",
             "ministral-14b",
@@ -114,6 +127,22 @@ def generate_aliases_for_model(model_id: str) -> list[str]:
         ])
 
     return aliases
+
+
+def get_lmstudio_native_models() -> dict:
+    """Fetch and format models as LM Studio native REST v1 response."""
+    open_ai_catalog = get_merged_models()
+    models = []
+    seen = set()
+    for item in open_ai_catalog.get("data", []):
+        m_id = item.get("id", "")
+        if m_id and m_id not in seen:
+            seen.add(m_id)
+            models.append({
+                "key": m_id,
+                "loaded_instances": [{"id": m_id}]
+            })
+    return {"models": models}
 
 
 def refresh_backend_models():
@@ -243,8 +272,20 @@ class MultiplexerHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
 
-        # Models catalog
-        if self.path in ("/v1/models", "/models"):
+        # LM Studio Native REST Models catalog (for nvpair-engine-manager discovery & residency)
+        if self.path in ("/api/v1/models", "/api/v1/models/"):
+            catalog = get_lmstudio_native_models()
+            payload = json.dumps(catalog).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        # OpenAI Models catalog (for OpenAI-compatible clients, Turnstone, and lmstudio-proxy)
+        if self.path in ("/v1/models", "/v1/models/", "/models", "/models/"):
             catalog = get_merged_models()
             payload = json.dumps(catalog).encode("utf-8")
             self.send_response(200)

@@ -24,6 +24,7 @@
       },
       "runtime": {
         "mode": "command",
+        "cli": "/usr/local/bin/pair-llama-server",
         "port": 1235,
         "bind": "0.0.0.0",
         "start": [
@@ -79,7 +80,26 @@
         "array": "data",
         "field": "id"
       }
+    },
+    "load_model": {
+      "description": "Load a model into memory.",
+      "cmd": ["/usr/local/bin/pair-llama-server", "load", "{model}"]
+    },
+    "unload_model": {
+      "description": "Unload a model from memory.",
+      "cmd": ["/usr/local/bin/pair-llama-server", "unload", "{model}"]
+    },
+    "list_downloaded": {
+      "description": "List models downloaded to disk.",
+      "cmd": ["/usr/local/bin/pair-llama-server", "ls"]
+    },
+    "chat": {
+      "description": "OpenAI-compatible chat completion.",
+      "http": {
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "body_schema": { "model": "string", "messages": "array" }
+      }
     }
   }
 }
-
