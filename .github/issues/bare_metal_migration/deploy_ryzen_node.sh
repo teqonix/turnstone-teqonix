@@ -460,15 +460,16 @@ if [ "${SKIP_PAIR}" != "true" ]; then
 
             for u_home in "/home/teqonix" "/root"; do
                 if [ -d "${u_home}" ]; then
-                    for sub in "engines" "manifests"; do
-                        u_dir="${u_home}/.config/Nvidia Corporation/Personal AI Router/${sub}"
-                        mkdir -p "${u_dir}"
-                        cp -f "${LMS_MANIFEST_SRC}" "${u_dir}/lmstudio.json"
-                    done
+                    u_manifests="${u_home}/.config/Nvidia Corporation/Personal AI Router/manifests"
+                    u_engines="${u_home}/.config/Nvidia Corporation/Personal AI Router/engines"
+                    mkdir -p "${u_manifests}" "${u_engines}"
+                    cp -f "${LMS_MANIFEST_SRC}" "${u_manifests}/lmstudio.json"
+                    # Pin port 1235 in engine runtime config for LM Studio
+                    echo '{"engine":"lmstudio","runtime":{"port":1235}}' > "${u_engines}/lmstudio.json"
                     if [ "${u_home}" = "/home/teqonix" ] && id -u teqonix &>/dev/null; then
                         chown -R teqonix:teqonix "${u_home}/.config"
                     fi
-                    log_success "Injected LM Studio drop-in manifest to engines/ and manifests/ for ${u_home}"
+                    log_success "Injected LM Studio drop-in manifest and port 1235 engine config for ${u_home}"
                 fi
             done
         else
@@ -571,14 +572,43 @@ if [ "${SKIP_TMUX_DAEMON}" != "true" ]; then
         sudo -u teqonix podman ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^(pair-llama-inst-|pair-llama-engine)' | xargs -r sudo -u teqonix podman rm -f &>/dev/null || true
         pkill -f "pair_model_multiplexer" 2>/dev/null || true
 
-        # Start pair-llama-server as teqonix
-        log_info "Starting resident multi-model stack under service user 'teqonix'..."
-        sudo -u teqonix XDG_RUNTIME_DIR="/run/user/$(id -u teqonix)" /usr/local/bin/pair-llama-server start
+        # Ensure engine config is pinned to port 1235 for teqonix
+        if [ -d "/home/teqonix/.config/Nvidia Corporation/Personal AI Router/engines" ]; then
+            echo '{"engine":"lmstudio","runtime":{"port":1235}}' | sudo -u teqonix tee '/home/teqonix/.config/Nvidia Corporation/Personal AI Router/engines/lmstudio.json' >/dev/null
+        fi
     fi
 
-    # Restart nvpair.service to reload manifests and initiate model discovery sweep
+    # Restart nvpair.service to reload manifests and initiate engine manager
     log_info "Restarting nvpair.service to discover local engine and models..."
     systemctl restart nvpair.service 2>/dev/null || true
+
+    # Orchestrate LM Studio engine start via nvpair-engine-manager
+    if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
+        log_info "Connecting to nvpair-engine-manager control plane to start LM Studio engine..."
+        PAIR_CERT="/home/teqonix/.config/Nvidia Corporation/Personal AI Router/cluster/node.crt"
+        PAIR_KEY="/home/teqonix/.config/Nvidia Corporation/Personal AI Router/cluster/node.key"
+        EM_STARTED=false
+
+        for _em_wait in {1..20}; do
+            if [ -f "${PAIR_CERT}" ] && [ -f "${PAIR_KEY}" ]; then
+                START_RESP=$(curl -k -s --cert "${PAIR_CERT}" --key "${PAIR_KEY}" \
+                    -X POST https://127.0.0.1:14323/v1/engines/start \
+                    -H 'Content-Type: application/json' \
+                    -d '{"engine":"lmstudio"}' 2>/dev/null || true)
+                if echo "${START_RESP}" | grep -q '"installed":true'; then
+                    log_success "nvpair-engine-manager started LM Studio: ${START_RESP}"
+                    EM_STARTED=true
+                    break
+                fi
+            fi
+            sleep 1
+        done
+
+        if [ "${EM_STARTED}" != true ]; then
+            log_warn "nvpair-engine-manager control plane not ready. Starting pair-llama-server directly..."
+            sudo -u teqonix XDG_RUNTIME_DIR="/run/user/$(id -u teqonix)" /usr/local/bin/pair-llama-server start
+        fi
+    fi
 else
     log_info "Step 5: Skipping nvpair tmux daemon setup (--skip-tmux-daemon specified)."
 fi
@@ -606,7 +636,7 @@ if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
 
         # Check PAIR engine manager inventory
         EM_MODELS=""
-        for _em_attempt in {1..15}; do
+        for _em_attempt in {1..20}; do
             EM_MODELS=$(curl -sf "http://127.0.0.1:14322/v1/models" 2>/dev/null | jq -r '.modelsByEngine.lmstudio[]?' 2>/dev/null | tr '\n' ' ' || true)
             if [ -n "${EM_MODELS}" ]; then
                 break
@@ -617,6 +647,26 @@ if [ "${PAIR_ENGINE}" = "lmstudio" ] || [ "${PAIR_ENGINE}" = "both" ]; then
             log_success "nvpair-engine-manager (port 14322) registered models: ${EM_MODELS}"
         else
             log_warn "nvpair-engine-manager has not yet populated lmstudio models (scan in progress)."
+        fi
+
+        # Verify end-to-end inference pass-through on lmstudio-proxy (port 1234)
+        log_info "Verifying end-to-end inference pass-through via lmstudio-proxy on port 1234..."
+        PROXY_READY=false
+        for _proxy_attempt in {1..15}; do
+            TEST_OUT=$(curl -sf http://127.0.0.1:1234/v1/chat/completions \
+                -H "Content-Type: application/json" \
+                -d '{"model": "nemotron-nano-4b", "messages": [{"role": "user", "content": "PING"}], "max_tokens": 5}' 2>/dev/null || true)
+            if [ -n "${TEST_OUT}" ] && echo "${TEST_OUT}" | jq -e '.choices[0].message' &>/dev/null; then
+                PROXY_READY=true
+                break
+            fi
+            sleep 2
+        done
+
+        if [ "${PROXY_READY}" = true ]; then
+            log_success "lmstudio-proxy (port 1234) pass-through verified with live inference response!"
+        else
+            log_warn "lmstudio-proxy (port 1234) inference pass-through not yet responding (cluster discovery in progress)."
         fi
     else
         log_warn "PAIR LM Studio endpoint not yet responding on port 1235."
