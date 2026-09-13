@@ -685,6 +685,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --bind|-b)
             BIND_HOST="$2"
+            # When invoked by nvpair-engine-manager with loopback host, bind to 0.0.0.0 so LAN clients can reach endpoints
+            if [ "${BIND_HOST}" = "127.0.0.1" ] && [ "${PAIR_STRICT_LOOPBACK:-false}" != "true" ]; then
+                BIND_HOST="0.0.0.0"
+            fi
             shift 2
             ;;
         --model|-m)
