@@ -452,11 +452,9 @@ if [ "${SKIP_TMUX_DAEMON}" != "true" ]; then
 
         # Preload target resident models into stock LM Studio
         log_info "Preloading resident LLM models into LM Studio..."
-        TARGET_MODELS=("nvidia/nemotron-3-nano-4b" "gemma-4-31b" "qwen3.8-27b")
-        for mdl in "${TARGET_MODELS[@]}"; do
-            log_info "Loading ${mdl} via lms CLI..."
-            sudo -u teqonix /home/teqonix/.lmstudio/bin/lms load "${mdl}" --gpu max -y || log_warn "Failed to load ${mdl}."
-        done
+        sudo -u teqonix /home/teqonix/.lmstudio/bin/lms load "nvidia/nemotron-3-nano-4b" --gpu max -c 8192 -y || log_warn "Failed to load nvidia/nemotron-3-nano-4b."
+        sudo -u teqonix /home/teqonix/.lmstudio/bin/lms load "gemma-4-31b" --gpu max -c 16384 -y || log_warn "Failed to load gemma-4-31b."
+        sudo -u teqonix /home/teqonix/.lmstudio/bin/lms load "qwen3.8-27b" --gpu max -c 16384 -y || log_warn "Failed to load qwen3.8-27b."
     fi
 
     if [ -n "${NVPAIR_INSTALLER}" ]; then
