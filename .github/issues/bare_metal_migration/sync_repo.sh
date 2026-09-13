@@ -53,10 +53,10 @@ log_section() {
 # Resolve Repository Root reliably (resolves symlinks if invoked via root link)
 REAL_SOURCE="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${REAL_SOURCE}")" && pwd)"
-if git rev-parse --show-toplevel &>/dev/null; then
-    REPO_ROOT="$(git rev-parse --show-toplevel)"
+if git -C "${SCRIPT_DIR}" rev-parse --show-toplevel &>/dev/null; then
+    REPO_ROOT="$(git -C "${SCRIPT_DIR}" rev-parse --show-toplevel)"
 else
-    REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+    REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 fi
 
 # Target Cluster Nodes Definition
